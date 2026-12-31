@@ -1,28 +1,45 @@
 // SPDX-License-Identifier: MPL-2.0
-// Persistent per-stream FFmpeg decoding service. One process hosts many independent
-// stream contexts. Binary protocol over stdin/stdout (little endian), no Base64/JSON.
+// Persistent per-stream FFmpeg decoding service. One process hosts many independent stream
+// contexts, each with its own worker thread and bounded queue. Binary protocol over
+// stdin/stdout (little endian), no Base64/JSON.
 //
 // Request : u8 type | u32 stream | u64 id | i64 timestamp | u32 length | payload
-//   type 1 OPEN   payload = "h264" | "hevc"   (creates/replaces the stream context)
-//   type 2 PACKET payload = one access unit    (id/timestamp identify the source packet)
-//   type 3 RESET  drop decoder state (seek); frames pending before reset are discarded
-//   type 4 FLUSH  drain delayed/reordered frames
-//   type 5 CLOSE  destroy the stream context
+//   1 OPEN    payload "h264|hevc[;width=N][;quality=Q][;queue=K]"  (creates/replaces stream)
+//             width   : downscale to at most N px wide, aspect preserved (0/absent = native)
+//             quality : JPEG qscale 2..31, lower is better (default 3)
+//             queue   : max queued packets before the sender is blocked (default 64)
+//   2 PACKET  one access unit; `id` and `timestamp` identify the source packet
+//   3 RESET   cancel queued + in-flight work, drop decoder state (seek / cancellation)
+//   4 FLUSH   drain delayed/reordered frames; ids that produced no picture get an ERROR
+//   5 CLOSE   destroy the stream
+//   6 PARAMS  Annex-B VPS/SPS/PPS to feed before the first keyframe after OPEN/RESET
+//             (for parameter sets that are only available earlier in the file)
 // Response: u8 status | u32 stream | u64 id | i64 timestamp | u32 length | payload
-//   status 0 FRAME  payload = JPEG for packet `id` (exact source identity, never substituted)
-//   status 1 ERROR  payload = message; `id` is the offending packet when known
-//   status 2 DONE   acknowledges OPEN/RESET/FLUSH/CLOSE
-// Frames are only emitted after a keyframe has been decoded since OPEN/RESET, so a seek
-// to a non-random-access point reports errors instead of returning corrupt pictures.
+//   0 FRAME  JPEG for packet `id`, `timestamp` = that packet's timestamp (never substituted)
+//   1 ERROR  message; `id` is the offending packet (0xFFFFFFFFFFFFFFFF when not applicable)
+//   2 DONE   acknowledges OPEN/RESET/FLUSH/CLOSE/PARAMS
+// Backpressure: when a stream's queue is full the reader blocks, so stdin stops draining and
+// the sender's pipe write blocks. Nothing is dropped silently.
+#include <atomic>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <cstdarg>
+#include <deque>
 #include <map>
-#include <set>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -34,162 +51,51 @@ extern "C" {
 namespace {
 constexpr uint32_t kMaxPayload = 64u << 20;
 constexpr int kMaxDim = 8192;
+constexpr uint64_t kNoId = ~0ull;
+constexpr size_t kMaxQueueBytes = 256u << 20;
 
-struct Stream {
-  const AVCodec *codec = nullptr;
-  AVCodecContext *ctx = nullptr;
-  AVPacket *pkt = nullptr;
-  AVFrame *frame = nullptr;
-  std::set<uint64_t> bad;  // packet ids whose decode logged an error
-  bool synced = false;  // keyframe seen since OPEN/RESET
-  int scale_width = 0;  // 0 = native size
-  ~Stream() {
-    avcodec_free_context(&ctx);
-    av_packet_free(&pkt);
-    av_frame_free(&frame);
-  }
-};
-
-std::map<uint32_t, std::unique_ptr<Stream>> streams;
-// libavcodec reports concealed/damaged slices only through the log; a hit while decoding a
-// packet marks that packet's id bad so its picture is reported as an error, never emitted.
-bool g_decode_error = false;
-void log_callback(void *, int level, const char *, va_list) {
-  if (level <= AV_LOG_ERROR) g_decode_error = true;
-}
-
-bool read_exact(void *buf, size_t n) { return fread(buf, 1, n, stdin) == n; }
-
+std::mutex g_out;
 void respond(uint8_t status, uint32_t stream, uint64_t id, int64_t ts, const void *data,
              uint32_t len) {
-  uint8_t head[1 + 4 + 8 + 8 + 4];
+  uint8_t head[25];
   head[0] = status;
   memcpy(head + 1, &stream, 4);
   memcpy(head + 5, &id, 8);
   memcpy(head + 13, &ts, 8);
   memcpy(head + 21, &len, 4);
+  std::lock_guard<std::mutex> lock(g_out);
   fwrite(head, 1, sizeof head, stdout);
   if (len) fwrite(data, 1, len, stdout);
   fflush(stdout);
 }
-
 void error(uint32_t stream, uint64_t id, int64_t ts, const std::string &msg) {
   respond(1, stream, id, ts, msg.data(), static_cast<uint32_t>(msg.size()));
 }
 
-bool open_stream(uint32_t sid, const std::string &name) {
-  auto s = std::make_unique<Stream>();
-  s->codec = avcodec_find_decoder_by_name(name == "hevc" ? "hevc" : name == "h264" ? "h264" : "");
-  if (!s->codec) return false;
-  s->ctx = avcodec_alloc_context3(s->codec);
-  s->ctx->thread_count = 1;
-  s->ctx->err_recognition = AV_EF_EXPLODE | AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER | AV_EF_AGGRESSIVE;
-  s->ctx->max_pixels = kMaxDim * kMaxDim;
-  if (avcodec_open2(s->ctx, s->codec, nullptr) < 0) return false;
-  s->pkt = av_packet_alloc();
-  s->frame = av_frame_alloc();
-  streams[sid] = std::move(s);
-  return true;
+// libavcodec reports concealed/damaged slices only via the log. The decoder runs on the
+// worker thread (threads=1), so a thread-local flag attributes the error to the right packet.
+thread_local bool t_decode_error = false;
+thread_local const void *t_decoder = nullptr;  // this worker's decoder context
+void log_callback(void *avcl, int level, const char *, va_list) {
+  // Only decoder errors count; encoder/scaler messages must not taint the packet.
+  if (level <= AV_LOG_ERROR && avcl == t_decoder) t_decode_error = true;
 }
 
-// Encode a decoded frame to JPEG using the mjpeg encoder (YUVJ420P).
-bool encode_jpeg(AVFrame *f, std::vector<uint8_t> &out, std::string &err) {
-  if (f->width < 1 || f->height < 1 || f->width > kMaxDim || f->height > kMaxDim) {
-    err = "invalid frame dimensions";
-    return false;
-  }
-  const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
-  if (!enc) { err = "mjpeg encoder unavailable"; return false; }
-  AVCodecContext *e = avcodec_alloc_context3(enc);
-  e->width = f->width;
-  e->height = f->height;
-  e->pix_fmt = AV_PIX_FMT_YUVJ420P;
-  e->time_base = AVRational{1, 25};
-  e->flags |= AV_CODEC_FLAG_QSCALE;
-  e->global_quality = 3 * FF_QP2LAMBDA;
-  e->color_range = AVCOL_RANGE_JPEG;
-  if (avcodec_open2(e, enc, nullptr) < 0) {
-    avcodec_free_context(&e);
-    err = "cannot open mjpeg encoder";
-    return false;
-  }
-  AVFrame *src = f;
-  AVFrame *conv = nullptr;
-  if (f->format != AV_PIX_FMT_YUVJ420P) {
-    conv = av_frame_alloc();
-    conv->format = AV_PIX_FMT_YUVJ420P;
-    conv->width = f->width;
-    conv->height = f->height;
-    av_frame_get_buffer(conv, 0);
-    SwsContext *sws = sws_getContext(f->width, f->height, static_cast<AVPixelFormat>(f->format),
-                                     f->width, f->height, AV_PIX_FMT_YUVJ420P, SWS_BILINEAR,
-                                     nullptr, nullptr, nullptr);
-    if (!sws) { av_frame_free(&conv); avcodec_free_context(&e); err = "sws init failed"; return false; }
-    sws_scale(sws, f->data, f->linesize, 0, f->height, conv->data, conv->linesize);
-    sws_freeContext(sws);
-    conv->pts = 0;
-    src = conv;
-  }
-  AVFrame *tmpp = av_frame_clone(src);
-  AVFrame &tmp = *tmpp;
-  tmp.pts = 0;
-  tmp.pict_type = AV_PICTURE_TYPE_NONE;
-  tmp.quality = e->global_quality;
-  tmp.color_range = AVCOL_RANGE_JPEG;
-  bool ok = false;
-  AVPacket *p = av_packet_alloc();
-  int sr = avcodec_send_frame(e, &tmp);
-  int rr = sr >= 0 ? avcodec_receive_packet(e, p) : sr;
-  if (rr < 0 && sr >= 0) {  // mjpeg may need a flush to emit the packet
-    avcodec_send_frame(e, nullptr);
-    rr = avcodec_receive_packet(e, p);
-  }
-  if (rr >= 0) {
-    out.assign(p->data, p->data + p->size);
-    ok = true;
-  } else {
-    char b[64];
-    av_strerror(rr, b, sizeof b);
-    err = std::string("jpeg encode failed: ") + b;
-  }
-  av_packet_free(&p);
-  av_frame_free(&tmpp);
-  if (conv) av_frame_free(&conv);
-  avcodec_free_context(&e);
-  return ok;
-}
+enum Type : uint8_t { OPEN = 1, PACKET, RESET, FLUSH, CLOSE, PARAMS };
 
-// Drain every frame currently available. Frame identity comes from the source packet id
-// carried through the decoder in pts, so reordered output keeps the right identity.
-void drain(uint32_t sid, Stream &s) {
-  for (;;) {
-    int r = avcodec_receive_frame(s.ctx, s.frame);
-    if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return;
-    if (r < 0) { error(sid, 0, 0, "decode error"); return; }
-    if ((s.frame->flags & AV_FRAME_FLAG_CORRUPT) || s.frame->decode_error_flags ||
-        s.bad.erase(static_cast<uint64_t>(s.frame->pts))) {
-      error(sid, static_cast<uint64_t>(s.frame->pts), 0, "corrupt frame dropped");
-      av_frame_unref(s.frame);
-      continue;
-    }
-    std::vector<uint8_t> jpeg;
-    std::string err;
-    uint64_t id = static_cast<uint64_t>(s.frame->pts);
-    int64_t ts = s.frame->pkt_dts;
-    if (encode_jpeg(s.frame, jpeg, err)) {
-      respond(0, sid, id, ts, jpeg.data(), static_cast<uint32_t>(jpeg.size()));
-    } else {
-      error(sid, id, ts, err);
-    }
-    av_frame_unref(s.frame);
-  }
-}
+struct Task {
+  uint8_t type;
+  uint64_t id;
+  int64_t ts;
+  uint64_t gen;
+  std::vector<uint8_t> payload;
+};
 
-bool is_keyframe(const Stream &s, const uint8_t *d, int n) {
+bool has_keyframe(bool hevc, const uint8_t *d, int n) {
   // Scan Annex-B NAL units for IDR (h264 type 5) / IRAP (hevc types 16..23).
-  bool hevc = s.codec->id == AV_CODEC_ID_HEVC;
   for (int i = 0; i + 3 < n; i++) {
-    if (d[i] == 0 && d[i + 1] == 0 && (d[i + 2] == 1 || (d[i + 2] == 0 && i + 4 < n && d[i + 3] == 1))) {
+    if (d[i] == 0 && d[i + 1] == 0 &&
+        (d[i + 2] == 1 || (d[i + 2] == 0 && i + 4 < n && d[i + 3] == 1))) {
       int h = i + (d[i + 2] == 1 ? 3 : 4);
       if (h >= n) break;
       if (hevc) {
@@ -202,13 +108,313 @@ bool is_keyframe(const Stream &s, const uint8_t *d, int n) {
   }
   return false;
 }
+
+class Stream {
+ public:
+  Stream(uint32_t sid, bool hevc, int width, int qscale, size_t queue_limit)
+      : sid_(sid), hevc_(hevc), width_(width), qscale_(qscale), limit_(queue_limit) {}
+  ~Stream() { stop(); }
+
+  bool init() {
+    const AVCodec *codec = avcodec_find_decoder_by_name(hevc_ ? "hevc" : "h264");
+    if (!codec) return false;
+    ctx_ = avcodec_alloc_context3(codec);
+    ctx_->thread_count = 1;
+    ctx_->err_recognition = AV_EF_EXPLODE | AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER |
+                            AV_EF_AGGRESSIVE;
+    ctx_->max_pixels = kMaxDim * kMaxDim;
+    if (avcodec_open2(ctx_, codec, nullptr) < 0) return false;
+    pkt_ = av_packet_alloc();
+    frame_ = av_frame_alloc();
+    worker_ = std::thread([this] { run(); });
+    return true;
+  }
+
+  // Reader-thread API. Blocks (backpressure) while the packet queue is full.
+  void submit(Task t) {
+    std::unique_lock<std::mutex> lock(m_);
+    if (t.type == PACKET) {
+      not_full_.wait(lock, [&] {
+        return stopping_ || (queue_.size() < limit_ && bytes_ < kMaxQueueBytes) ||
+               t.gen != gen_.load();
+      });
+      if (stopping_) return;
+      bytes_ += t.payload.size();
+    }
+    queue_.push_back(std::move(t));
+    not_empty_.notify_one();
+  }
+
+  // Cancels everything queued, invalidates in-flight output, then schedules the state reset.
+  void reset(uint64_t id, int64_t ts) {
+    std::lock_guard<std::mutex> lock(m_);
+    queue_.clear();
+    bytes_ = 0;
+    gen_++;
+    queue_.push_back(Task{RESET, id, ts, gen_.load(), {}});
+    not_empty_.notify_one();
+    not_full_.notify_all();
+  }
+
+  uint64_t generation() const { return gen_.load(); }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      stopping_ = true;
+      gen_++;
+      queue_.clear();
+      not_empty_.notify_all();
+      not_full_.notify_all();
+    }
+    if (worker_.joinable()) worker_.join();
+    if (enc_) avcodec_free_context(&enc_);
+    if (sws_) sws_freeContext(sws_);
+    sws_ = nullptr;
+    avcodec_free_context(&ctx_);
+    av_packet_free(&pkt_);
+    av_frame_free(&frame_);
+  }
+
+ private:
+  void run() {
+    t_decoder = ctx_;
+    for (;;) {
+      Task t;
+      {
+        std::unique_lock<std::mutex> lock(m_);
+        not_empty_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (stopping_) return;
+        t = std::move(queue_.front());
+        queue_.pop_front();
+        bytes_ -= t.type == PACKET ? t.payload.size() : 0;
+        not_full_.notify_all();
+      }
+      handle(t);
+    }
+  }
+
+  bool stale(const Task &t) const { return t.gen != gen_.load(); }
+
+  void handle(Task &t) {
+    switch (t.type) {
+      case PACKET:
+        if (!stale(t)) packet(t);
+        break;
+      case PARAMS:
+        params_ = std::move(t.payload);
+        respond(2, sid_, t.id, t.ts, nullptr, 0);
+        break;
+      case FLUSH:
+        avcodec_send_packet(ctx_, nullptr);
+        drain(t.gen);
+        // Any packet that never produced a picture (e.g. RASL leading pictures after a CRA
+        // random access point) is reported instead of being silently missing.
+        for (auto &p : pending_) error(sid_, p.first, p.second, "no picture produced");
+        pending_.clear();
+        avcodec_flush_buffers(ctx_);
+        synced_ = false;
+        bad_.clear();
+        respond(2, sid_, t.id, t.ts, nullptr, 0);
+        break;
+      case RESET:
+        avcodec_flush_buffers(ctx_);
+        pending_.clear();
+        bad_.clear();
+        synced_ = false;
+        respond(2, sid_, t.id, t.ts, nullptr, 0);
+        break;
+      case CLOSE:
+        respond(2, sid_, t.id, t.ts, nullptr, 0);
+        break;
+      default:
+        break;
+    }
+  }
+
+  void packet(Task &t) {
+    if (!synced_) {
+      if (!has_keyframe(hevc_, t.payload.data(), static_cast<int>(t.payload.size()))) {
+        error(sid_, t.id, t.ts, "no random access point yet");
+        return;
+      }
+      synced_ = true;
+      if (!params_.empty()) feed(params_.data(), params_.size(), AV_NOPTS_VALUE);
+    }
+    pending_[t.id] = t.ts;
+    t_decode_error = false;
+    int r = feed(t.payload.data(), t.payload.size(), static_cast<int64_t>(t.id));
+    if (r < 0) {
+      pending_.erase(t.id);
+      error(sid_, t.id, t.ts, "send_packet failed");
+      return;
+    }
+    if (t_decode_error) bad_.insert(t.id);
+    t_decode_error = false;
+    drain(t.gen);
+    if (t_decode_error) bad_.insert(t.id);
+  }
+
+  int feed(const uint8_t *data, size_t len, int64_t pts) {
+    av_packet_unref(pkt_);
+    if (av_new_packet(pkt_, static_cast<int>(len)) < 0) return -1;
+    memcpy(pkt_->data, data, len);
+    pkt_->pts = pts;
+    return avcodec_send_packet(ctx_, pkt_);
+  }
+
+  void drain(uint64_t gen) {
+    for (;;) {
+      int r = avcodec_receive_frame(ctx_, frame_);
+      if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return;
+      if (r < 0) {
+        error(sid_, kNoId, 0, "decode error");
+        return;
+      }
+      uint64_t id = static_cast<uint64_t>(frame_->pts);
+      auto it = pending_.find(id);
+      int64_t ts = it == pending_.end() ? 0 : it->second;
+      if (it != pending_.end()) pending_.erase(it);
+      if (gen != gen_.load()) {  // canceled while decoding: output is no longer wanted
+        av_frame_unref(frame_);
+        continue;
+      }
+      if ((frame_->flags & AV_FRAME_FLAG_CORRUPT) || frame_->decode_error_flags ||
+          bad_.erase(id)) {
+        error(sid_, id, ts, "damaged picture dropped");
+      } else {
+        std::vector<uint8_t> jpeg;
+        std::string err;
+        if (encode(frame_, jpeg, err))
+          respond(0, sid_, id, ts, jpeg.data(), static_cast<uint32_t>(jpeg.size()));
+        else
+          error(sid_, id, ts, err);
+      }
+      av_frame_unref(frame_);
+    }
+  }
+
+  // JPEG encode with optional aspect-preserving downscale. One sws pass also converts
+  // pixel format and range, and the encoder context is reused while the size is unchanged.
+  bool encode(AVFrame *f, std::vector<uint8_t> &out, std::string &err) {
+    if (f->width < 1 || f->height < 1 || f->width > kMaxDim || f->height > kMaxDim) {
+      err = "invalid frame dimensions";
+      return false;
+    }
+    int w = f->width, h = f->height;
+    if (width_ > 0 && w > width_) {
+      h = static_cast<int>((static_cast<int64_t>(f->height) * width_ + f->width / 2) / f->width);
+      w = width_;
+    }
+    w &= ~1;
+    h &= ~1;
+    if (w < 2 || h < 2) {
+      err = "invalid output dimensions";
+      return false;
+    }
+    if (!enc_ || enc_->width != w || enc_->height != h) {
+      if (enc_) avcodec_free_context(&enc_);
+      const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+      if (!enc) {
+        err = "mjpeg encoder unavailable";
+        return false;
+      }
+      enc_ = avcodec_alloc_context3(enc);
+      enc_->width = w;
+      enc_->height = h;
+      enc_->pix_fmt = AV_PIX_FMT_YUVJ420P;
+      enc_->time_base = AVRational{1, 25};
+      enc_pts_ = 0;
+      enc_->flags |= AV_CODEC_FLAG_QSCALE;
+      enc_->global_quality = qscale_ * FF_QP2LAMBDA;
+      enc_->color_range = AVCOL_RANGE_JPEG;
+      if (avcodec_open2(enc_, enc, nullptr) < 0) {
+        avcodec_free_context(&enc_);
+        err = "cannot open mjpeg encoder";
+        return false;
+      }
+    }
+    sws_ = sws_getCachedContext(sws_, f->width, f->height, static_cast<AVPixelFormat>(f->format),
+                                w, h, AV_PIX_FMT_YUVJ420P, SWS_BILINEAR, nullptr, nullptr,
+                                nullptr);
+    if (!sws_) {
+      err = "sws init failed";
+      return false;
+    }
+    AVFrame *conv = av_frame_alloc();
+    conv->format = AV_PIX_FMT_YUVJ420P;
+    conv->width = w;
+    conv->height = h;
+    conv->color_range = AVCOL_RANGE_JPEG;
+    bool ok = false;
+    if (av_frame_get_buffer(conv, 0) >= 0) {
+      sws_scale(sws_, f->data, f->linesize, 0, f->height, conv->data, conv->linesize);
+      conv->pts = enc_pts_++;
+      conv->quality = enc_->global_quality;
+      AVPacket *p = av_packet_alloc();
+      int rr = avcodec_send_frame(enc_, conv);
+      if (rr >= 0) rr = avcodec_receive_packet(enc_, p);
+      if (rr >= 0) {
+        out.assign(p->data, p->data + p->size);
+        ok = true;
+      } else {
+        char b[64];
+        av_strerror(rr, b, sizeof b);
+        err = std::string("jpeg encode failed: ") + b;
+      }
+      av_packet_free(&p);
+    } else {
+      err = "out of memory";
+    }
+    av_frame_free(&conv);
+    return ok;
+  }
+
+  const uint32_t sid_;
+  const bool hevc_;
+  const int width_;
+  const int qscale_;
+  const size_t limit_;
+  AVCodecContext *ctx_ = nullptr;
+  AVCodecContext *enc_ = nullptr;
+  SwsContext *sws_ = nullptr;
+  AVPacket *pkt_ = nullptr;
+  AVFrame *frame_ = nullptr;
+  std::vector<uint8_t> params_;
+  std::map<uint64_t, int64_t> pending_;  // worker-thread only: submitted id -> timestamp
+  std::set<uint64_t> bad_;  // packet ids whose decode logged an error
+  bool synced_ = false;
+  int64_t enc_pts_ = 0;
+
+  std::mutex m_;
+  std::condition_variable not_empty_, not_full_;
+  std::deque<Task> queue_;
+  size_t bytes_ = 0;
+  bool stopping_ = false;
+  std::atomic<uint64_t> gen_{0};
+  std::thread worker_;
+};
+
+bool read_exact(void *buf, size_t n) { return fread(buf, 1, n, stdin) == n; }
+
+int option(const std::string &spec, const char *key, int def, int lo, int hi) {
+  std::string k = std::string(";") + key + "=";
+  size_t p = spec.find(k);
+  if (p == std::string::npos) return def;
+  long v = strtol(spec.c_str() + p + k.size(), nullptr, 10);
+  return v < lo ? lo : v > hi ? hi : static_cast<int>(v);
+}
 }  // namespace
 
 int main() {
+#ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   av_log_set_level(AV_LOG_ERROR);
   av_log_set_callback(log_callback);
-  uint8_t head[1 + 4 + 8 + 8 + 4];
-  std::vector<uint8_t> payload;
+  std::map<uint32_t, std::unique_ptr<Stream>> streams;
+  uint8_t head[25];
   while (read_exact(head, sizeof head)) {
     uint8_t type = head[0];
     uint32_t sid, len;
@@ -219,54 +425,51 @@ int main() {
     memcpy(&ts, head + 13, 8);
     memcpy(&len, head + 21, 4);
     if (len > kMaxPayload) return 2;
-    payload.resize(len);
+    std::vector<uint8_t> payload(len);
     if (len && !read_exact(payload.data(), len)) return 2;
 
-    if (type == 1) {
-      std::string name(payload.begin(), payload.end());
-      if (open_stream(sid, name)) respond(2, sid, id, ts, nullptr, 0);
-      else error(sid, id, ts, "cannot open decoder");
+    if (type == OPEN) {
+      std::string spec(payload.begin(), payload.end());
+      std::string codec = spec.substr(0, spec.find(';'));
+      if (codec != "h264" && codec != "hevc") {
+        error(sid, id, ts, "unsupported codec");
+        continue;
+      }
+      streams.erase(sid);
+      auto s = std::make_unique<Stream>(sid, codec == "hevc", option(spec, "width", 0, 0, kMaxDim),
+                                        option(spec, "quality", 3, 2, 31),
+                                        static_cast<size_t>(option(spec, "queue", 64, 1, 4096)));
+      if (!s->init()) {
+        error(sid, id, ts, "cannot open decoder");
+        continue;
+      }
+      streams[sid] = std::move(s);
+      respond(2, sid, id, ts, nullptr, 0);
       continue;
     }
     auto it = streams.find(sid);
-    if (it == streams.end()) { error(sid, id, ts, "unknown stream"); continue; }
+    if (it == streams.end()) {
+      error(sid, id, ts, "unknown stream");
+      continue;
+    }
     Stream &s = *it->second;
-    if (type == 2) {
-      if (!s.synced) {
-        if (!is_keyframe(s, payload.data(), static_cast<int>(len))) {
-          error(sid, id, ts, "no random access point yet");
-          continue;
-        }
-        s.synced = true;
-      }
-      av_packet_unref(s.pkt);
-      s.pkt->data = nullptr;
-      if (av_new_packet(s.pkt, static_cast<int>(len)) < 0) { error(sid, id, ts, "oom"); continue; }
-      memcpy(s.pkt->data, payload.data(), len);
-      s.pkt->pts = static_cast<int64_t>(id);
-      s.pkt->dts = ts;
-      g_decode_error = false;
-      int r = avcodec_send_packet(s.ctx, s.pkt);
-      if (r < 0) { error(sid, id, ts, "send_packet failed"); continue; }
-      if (g_decode_error) s.bad.insert(id);
-      g_decode_error = false;
-      drain(sid, s);
-      if (g_decode_error) s.bad.insert(id);
-    } else if (type == 3 || type == 4) {
-      if (type == 4) {
-        avcodec_send_packet(s.ctx, nullptr);
-        drain(sid, s);
-      }
-      avcodec_flush_buffers(s.ctx);
-      s.synced = false;
-      s.bad.clear();
-      respond(2, sid, id, ts, nullptr, 0);
-    } else if (type == 5) {
-      streams.erase(it);
-      respond(2, sid, id, ts, nullptr, 0);
-    } else {
-      error(sid, id, ts, "unknown request");
+    switch (type) {
+      case PACKET:
+      case PARAMS:
+      case FLUSH:
+        s.submit(Task{type, id, ts, s.generation(), std::move(payload)});
+        break;
+      case RESET:
+        s.reset(id, ts);
+        break;
+      case CLOSE:
+        streams.erase(it);
+        respond(2, sid, id, ts, nullptr, 0);
+        break;
+      default:
+        error(sid, id, ts, "unknown request");
     }
   }
+  streams.clear();
   return 0;
 }

@@ -14,20 +14,22 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file_
 W, H, N = 320, 240, 48
 
 
-def make_fixture(codec, d, name):
+def make_fixture(codec, d, name, open_gop=False, keyint=12, bframes=3, w=W, h=H, n=N):
     enc = {"h264": "libx264", "hevc": "libx265"}[codec]
-    extra = ["-x265-params", "log-level=none:bframes=3:keyint=12:open-gop=0"] if codec == "hevc" else \
-        ["-x264-params", "bframes=3:keyint=12:open-gop=0:scenecut=0"]
+    og = int(open_gop)
+    extra = ["-x265-params", f"log-level=none:bframes={bframes}:keyint={keyint}:open-gop={og}:scenecut=0"] \
+        if codec == "hevc" else \
+        ["-x264-params", f"bframes={bframes}:keyint={keyint}:open-gop={og}:scenecut=0"]
     path = os.path.join(d, name)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    f"testsrc2=size={W}x{H}:rate=25,format=yuv420p", "-frames:v", str(N),
+                    f"testsrc2=size={w}x{h}:rate=25,format=yuv420p", "-frames:v", str(n),
                     "-c:v", enc, "-pix_fmt", "yuv420p", *extra, "-f", codec, path], check=True)
     data = open(path, "rb").read()
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-f", codec, "-show_packets", "-show_entries",
          "packet=pos,size", "-of", "json", path], capture_output=True, check=True).stdout)
     packets = [data[int(p["pos"]):int(p["pos"]) + int(p["size"])] for p in probe["packets"]]
-    assert len(packets) == N, len(packets)
+    assert len(packets) == n, len(packets)
     # Display-order reference frames (gray) and which packet produced each.
     fr = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-f", codec, "-show_frames", "-show_entries", "frame=pkt_pos",
@@ -38,8 +40,8 @@ def make_fixture(codec, d, name):
     order = [pos_to_id[int(f["pkt_pos"])] for f in fr["frames"]]
     raw = subprocess.run(["ffmpeg", "-v", "error", "-f", codec, "-i", path, "-f", "rawvideo",
                           "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
-    ref = {order[k]: np.frombuffer(raw[k * W * H:(k + 1) * W * H], np.uint8).reshape(H, W)
-           for k in range(N)}
+    ref = {order[k]: np.frombuffer(raw[k * w * h:(k + 1) * w * h], np.uint8).reshape(h, w)
+           for k in range(n)}
     return packets, ref
 
 
@@ -182,4 +184,5 @@ def main():
     print("ALL PASSED")
 
 
-main()
+if __name__ == "__main__":
+    main()
