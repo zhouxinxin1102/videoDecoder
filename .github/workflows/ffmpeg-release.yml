@@ -1,0 +1,100 @@
+name: Publish FFmpeg binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New immutable native release tag (ffmpeg-vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: win32-x64 }
+          - { os: windows-11-arm, target: win32-arm64 }
+          - { os: ubuntu-22.04, target: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: linux-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
+          - { os: macos-latest, target: darwin-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Validate release tag and build architecture
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$TAG" =~ ^ffmpeg-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(node -p "process.platform + '-' + process.arch")" = "$TARGET"
+      - uses: msys2/setup-msys2@v2
+        if: matrix.target == 'win32-x64'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc make diffutils curl
+      - uses: msys2/setup-msys2@v2
+        if: matrix.target == 'win32-arm64'
+        with:
+          msystem: CLANGARM64
+          install: mingw-w64-clang-aarch64-clang make diffutils curl
+      - name: Build JPEG decoder CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: JOBS=4 bash ffmpeg/build.sh "$TARGET"
+      - name: Build JPEG decoder CLI (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: JOBS=4 bash ffmpeg/build.sh "$TARGET"
+      - name: Verify the bundled JPEG decoders
+        run: node ffmpeg/verify.cjs ${{ matrix.target }}
+      - name: Archive native modules
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir bundle
+          cp -R "ffmpeg/dist/$TARGET" bundle/jpeg
+          tar -czf "$TARGET.tar.gz" -C bundle .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-${{ matrix.target }}
+          path: ${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ffmpeg-*
+          merge-multiple: true
+      - name: Publish new native version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^ffmpeg-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum *.tar.gz | tee SHA256SUMS
+          gh release create "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --latest=false --title "$TAG" \
+            --notes "FFmpeg CLI binaries with matching source and licensing information. Source commit: $GITHUB_SHA."
