@@ -41,7 +41,7 @@ jobs:
         if: matrix.target == 'win32-x64'
         with:
           msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf make diffutils curl
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-nasm make diffutils curl
       - uses: msys2/setup-msys2@v2
         if: matrix.target == 'win32-arm64'
         with:
@@ -53,6 +53,9 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: JOBS=4 bash ffmpeg/build.sh "$TARGET"
+      - name: Install NASM (Linux x64)
+        if: matrix.target == 'linux-x64'
+        run: sudo apt-get update && sudo apt-get install -y nasm
       - name: Build JPEG decoder CLI and vdecoder service (Unix)
         if: runner.os != 'Windows'
         shell: bash

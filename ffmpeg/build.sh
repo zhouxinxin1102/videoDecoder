@@ -36,7 +36,7 @@ fi
 (
   cd "$src"
   ./configure --disable-everything --disable-autodetect --disable-network --disable-doc \
-    --disable-debug --disable-avdevice --disable-swresample --disable-x86asm \
+    --disable-debug --disable-avdevice --disable-swresample \
     --enable-ffmpeg --enable-ffprobe --enable-decoder=h264,hevc,mjpeg,rawvideo \
     --enable-encoder=mjpeg,rawvideo --enable-parser=h264,hevc,mjpeg \
     --enable-demuxer=h264,hevc,mjpeg,rawvideo --enable-muxer=mpjpeg,rawvideo \

@@ -147,7 +147,17 @@ def main():
             else:
                 assert err < 3.0, f"{codec}: truncated packet produced a wrong picture (err {err:.1f})"
         print(f"{codec}: truncated input -> {sum(r[0] == 1 for r in res)} errors, "
-              f"{len(bad)} frames (any emitted frame matched the reference)")
+              f"{len(bad)} frames")
+        if codec == "h264":
+            # A delayed decode error must not be assigned to a valid packet sent later.
+            svc.send(2, 1, N, -1, packets[0][: len(packets[0]) // 2])
+            recovered = decode_range(svc, 1, packets, 0, 12)
+            frames = [r for r in recovered if r[0] == 0 and r[2] != N]
+            got = sorted(r[2] for r in frames)
+            assert got == list(range(12)), got
+            assert not any(r[0] == 1 and 0 <= r[2] < 12 for r in recovered)
+            for r in frames:
+                check_frame(ref, r[2], r[4], "after truncated input")
         svc.send(5, 1)
         assert svc.recv()[0] == 2
         svc.p.stdin.close()
@@ -156,9 +166,9 @@ def main():
     pa, ra = make_fixture("h264", d, "a.h264")
     pb, rb = make_fixture("hevc", d, "b.hevc")
     svc = Service()
-    svc.send(1, 10, payload=b"h264")
+    svc.send(1, 10, payload=b"h264;threads=1")
     svc.recv()
-    svc.send(1, 20, payload=b"hevc")
+    svc.send(1, 20, payload=b"hevc;threads=4")
     svc.recv()
     for i in range(N):
         svc.send(2, 10, i, i, pa[i])
