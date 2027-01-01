@@ -158,6 +158,12 @@ class Stream {
 
   uint64_t generation() const { return gen_.load(); }
 
+  // Graceful shutdown on stdin EOF: finish everything already queued before exiting.
+  void finish() {
+    std::unique_lock<std::mutex> lock(m_);
+    idle_.wait(lock, [&] { return stopping_ || (queue_.empty() && !busy_); });
+  }
+
   void stop() {
     {
       std::lock_guard<std::mutex> lock(m_);
@@ -187,10 +193,16 @@ class Stream {
         if (stopping_) return;
         t = std::move(queue_.front());
         queue_.pop_front();
+        busy_ = true;
         bytes_ -= t.type == PACKET ? t.payload.size() : 0;
         not_full_.notify_all();
       }
       handle(t);
+      {
+        std::lock_guard<std::mutex> lock(m_);
+        busy_ = false;
+      }
+      idle_.notify_all();
     }
   }
 
@@ -387,7 +399,8 @@ class Stream {
   int64_t enc_pts_ = 0;
 
   std::mutex m_;
-  std::condition_variable not_empty_, not_full_;
+  std::condition_variable not_empty_, not_full_, idle_;
+  bool busy_ = false;
   std::deque<Task> queue_;
   size_t bytes_ = 0;
   bool stopping_ = false;
@@ -470,6 +483,7 @@ int main() {
         error(sid, id, ts, "unknown request");
     }
   }
+  for (auto &entry : streams) entry.second->finish();
   streams.clear();
   return 0;
 }

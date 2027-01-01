@@ -21,8 +21,6 @@ jobs:
           - { os: windows-11-arm, target: win32-arm64 }
           - { os: ubuntu-22.04, target: linux-x64 }
           - { os: ubuntu-22.04-arm, target: linux-arm64 }
-          - { os: macos-15-intel, target: darwin-x64 }
-          - { os: macos-latest, target: darwin-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -49,13 +47,13 @@ jobs:
         with:
           msystem: CLANGARM64
           install: mingw-w64-clang-aarch64-clang make diffutils curl
-      - name: Build JPEG decoder CLI (Windows)
+      - name: Build JPEG decoder CLI and vdecoder service (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         env:
           TARGET: ${{ matrix.target }}
         run: JOBS=4 bash ffmpeg/build.sh "$TARGET"
-      - name: Build JPEG decoder CLI (Unix)
+      - name: Build JPEG decoder CLI and vdecoder service (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -97,4 +95,4 @@ jobs:
           sha256sum *.tar.gz | tee SHA256SUMS
           gh release create "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --latest=false --title "$TAG" \
-            --notes "FFmpeg CLI binaries with matching source and licensing information. Source commit: $GITHUB_SHA."
+            --notes "FFmpeg CLI binaries and the persistent vdecoder service (Windows and Linux) with matching source and licensing information. Source commit: $GITHUB_SHA."

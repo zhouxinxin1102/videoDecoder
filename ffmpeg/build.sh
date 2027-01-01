@@ -41,13 +41,25 @@ fi
     --enable-encoder=mjpeg,rawvideo --enable-parser=h264,hevc,mjpeg \
     --enable-demuxer=h264,hevc,mjpeg,rawvideo --enable-muxer=mpjpeg,rawvideo \
     --enable-protocol=pipe,file --enable-filter=showinfo,format,scale,null \
-    --enable-small --enable-pic --enable-static --disable-shared "${extra[@]}" || { tail -100 ffbuild/config.log >&2; exit 1; }
+    --enable-small --enable-pic --enable-static --disable-shared --prefix="$src/install" "${extra[@]}" || { tail -100 ffbuild/config.log >&2; exit 1; }
   make -j"${JOBS:-4}" "ffmpeg$ext" "ffprobe$ext"
+  # Static libraries/headers of the same pinned build, for the persistent vdecoder service.
+  make install-libs install-headers
 )
+# Persistent per-stream decoder service, linked statically against the pinned LGPL libraries.
+cxx="${CXX:-g++}"
+[[ "$target" == win32-arm64 ]] && cxx=clang++
+export PKG_CONFIG_PATH="$src/install/lib/pkgconfig"
+link=(-static-libstdc++ -static-libgcc)
+[[ "$target" == win32-* ]] && link=(-static)
+"$cxx" -O2 -std=c++17 -pthread ../decoder/vdecoder.cpp -o "$out/vdecoder$ext" \
+  $(pkg-config --static --cflags libavcodec libswscale libavutil) \
+  $(pkg-config --static --libs libavcodec libswscale libavutil) "${link[@]}"
+cp ../decoder/vdecoder.cpp "$out/"
 cp "$src/ffmpeg$ext" "$src/ffprobe$ext" "$out/"
 cp "$src/COPYING.LGPLv2.1" "$src/LICENSE.md" "$src/config.h" "$src/ffbuild/config.mak" "$out/"
 cp "$src/source.tar.xz" "$out/ffmpeg-7.1.5.tar.xz"
 cp ./build.sh "$out/"
-chmod 755 "$out/ffmpeg$ext" "$out/ffprobe$ext"
+chmod 755 "$out/ffmpeg$ext" "$out/ffprobe$ext" "$out/vdecoder$ext"
 "$out/ffmpeg$ext" -version
 "$out/ffprobe$ext" -version

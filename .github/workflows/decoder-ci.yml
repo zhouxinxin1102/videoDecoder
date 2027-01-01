@@ -1,0 +1,41 @@
+name: Decoder tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libavcodec-dev libavutil-dev libswscale-dev cmake g++ pkg-config python3-numpy python3-pil
+      - run: cmake -S decoder -B decoder/build -DCMAKE_BUILD_TYPE=Release && cmake --build decoder/build
+      - run: python3 decoder/test_vdecoder.py decoder/build/vdecoder
+      - run: python3 decoder/test_vdecoder_extra.py decoder/build/vdecoder
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-numpy
+            mingw-w64-ucrt-x86_64-python-pillow
+      - run: cmake -S decoder -B decoder/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build decoder/build
+      - run: python decoder/test_vdecoder.py decoder/build/vdecoder.exe
+      - run: python decoder/test_vdecoder_extra.py decoder/build/vdecoder.exe

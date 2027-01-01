@@ -67,3 +67,46 @@ for (const [codec, encoded] of Object.entries(fixture)) {
   assert.equal(jpeg.toString("latin1").match(/Content-type: image\/jpeg/g)?.length, 4);
   console.log("Bundled JPEG smoke passed:", target, codec);
 }
+
+// Persistent service: every access unit must come back as a JPEG under its own packet id.
+for (const [codec, encoded] of Object.entries(fixture)) {
+  const data = Buffer.from(encoded, "base64");
+  const packets = JSON.parse(
+    run(
+      "ffprobe",
+      ["-v", "error", "-f", codec, "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", "-i", "pipe:0"],
+      data,
+    ),
+  ).packets.map((p) => data.subarray(Number(p.pos), Number(p.pos) + Number(p.size)));
+  const frame = (type, id, payload = Buffer.alloc(0)) => {
+    const head = Buffer.alloc(25);
+    head.writeUInt8(type, 0);
+    head.writeUInt32LE(1, 1);
+    head.writeBigUInt64LE(BigInt(id), 5);
+    head.writeBigInt64LE(BigInt(id), 13);
+    head.writeUInt32LE(payload.length, 21);
+    return Buffer.concat([head, payload]);
+  };
+  const input = Buffer.concat([
+    frame(1, 0, Buffer.from(codec)),
+    ...packets.map((p, i) => frame(2, i, p)),
+    frame(4, 99),
+  ]);
+  const out = run("vdecoder", [], input);
+  const ids = [];
+  for (let off = 0; off < out.length; ) {
+    const status = out.readUInt8(off);
+    const id = Number(out.readBigUInt64LE(off + 5));
+    const len = out.readUInt32LE(off + 21);
+    const body = out.subarray(off + 25, off + 25 + len);
+    assert.notEqual(status, 1, "decoder error: " + body.toString());
+    if (status === 0) {
+      assert.equal(body.readUInt16BE(0), 0xffd8);
+      assert.equal(body.readUInt16BE(body.length - 2), 0xffd9);
+      ids.push(id);
+    }
+    off += 25 + len;
+  }
+  assert.deepEqual(ids.sort(), packets.map((_, i) => i));
+  console.log("Persistent vdecoder smoke passed:", target, codec);
+}
