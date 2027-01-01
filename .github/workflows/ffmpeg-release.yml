@@ -41,12 +41,12 @@ jobs:
         if: matrix.target == 'win32-x64'
         with:
           msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc make diffutils curl
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf make diffutils curl
       - uses: msys2/setup-msys2@v2
         if: matrix.target == 'win32-arm64'
         with:
           msystem: CLANGARM64
-          install: mingw-w64-clang-aarch64-clang make diffutils curl
+          install: mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-pkgconf make diffutils curl
       - name: Build JPEG decoder CLI and vdecoder service (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
